@@ -1,0 +1,1006 @@
+
+<?php
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
+require_once __DIR__ . '/../../config/database.php';
+
+// SOLO ADMINISTRADOR
+if (empty($_SESSION['usuario_id'])) {
+    header('Location: ../../login.php');
+    exit;
+}
+
+if (($_SESSION['rol'] ?? '') !== 'administrador') {
+    http_response_code(403);
+    exit('Acceso denegado. Solo el administrador puede gestionar estudiantes.');
+}
+
+$mensaje = '';
+$error = '';
+$editar = null;
+
+function e($valor) {
+    return htmlspecialchars((string)$valor, ENT_QUOTES, 'UTF-8');
+}
+
+// PROCESAR FORMULARIOS
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+
+    $accion = $_POST['accion'] ?? '';
+
+    try {
+
+        // REGISTRAR O EDITAR ESTUDIANTE
+        if ($accion === 'guardar') {
+
+            $id = (int)($_POST['id'] ?? 0);
+            $codigo = trim($_POST['codigo'] ?? '');
+            $nombres = trim($_POST['nombres'] ?? '');
+            $apellidos = trim($_POST['apellidos'] ?? '');
+            $aula_id = (int)($_POST['aula_id'] ?? 0);
+
+            if ($codigo === '' || $nombres === '' || $apellidos === '' || $aula_id <= 0) {
+                throw new Exception('Completa todos los campos.');
+            }
+
+            if ($id > 0) {
+
+                $conexion->beginTransaction();
+
+                try {
+
+                    $stmt = $conexion->prepare("
+                        UPDATE estudiantes
+                        SET codigo = ?, nombres = ?, apellidos = ?, aula_id = ?
+                        WHERE id = ?
+                    ");
+
+                    $stmt->execute([
+                        $codigo, $nombres, $apellidos, $aula_id, $id
+                    ]);
+
+                    $stmt = $conexion->prepare("
+                        UPDATE usuarios u
+                        INNER JOIN estudiantes e ON e.usuario_id = u.id
+                        SET u.nombres = ?, u.apellidos = ?
+                        WHERE e.id = ?
+                    ");
+
+                    $stmt->execute([$nombres, $apellidos, $id]);
+
+                    $conexion->commit();
+
+                } catch (Throwable $ex) {
+
+                    if ($conexion->inTransaction()) {
+                        $conexion->rollBack();
+                    }
+
+                    throw $ex;
+                }
+
+                header('Location: index.php?ok=actualizado');
+                exit;
+
+            } else {
+
+                $stmt = $conexion->prepare("
+                    INSERT INTO estudiantes
+                    (codigo, nombres, apellidos, aula_id, estado)
+                    VALUES (?, ?, ?, ?, 1)
+                ");
+
+                $stmt->execute([
+                    $codigo, $nombres, $apellidos, $aula_id
+                ]);
+
+                header('Location: index.php?ok=registrado');
+                exit;
+            }
+        }
+
+        // DAR DE BAJA O REACTIVAR
+        elseif ($accion === 'cambiar_estado') {
+
+            $id = (int)($_POST['id'] ?? 0);
+            $estado = (int)($_POST['estado'] ?? -1);
+
+            if ($id <= 0 || !in_array($estado, [0, 1], true)) {
+                throw new Exception('Datos de estado no válidos.');
+            }
+
+            $conexion->beginTransaction();
+
+            try {
+
+                $stmt = $conexion->prepare("
+                    SELECT usuario_id
+                    FROM estudiantes
+                    WHERE id = ?
+                    FOR UPDATE
+                ");
+
+                $stmt->execute([$id]);
+                $usuarioId = $stmt->fetchColumn();
+
+                if ($usuarioId === false) {
+                    throw new Exception('No se encontró el estudiante.');
+                }
+
+                $stmt = $conexion->prepare("
+                    UPDATE estudiantes
+                    SET estado = ?
+                    WHERE id = ?
+                ");
+
+                $stmt->execute([$estado, $id]);
+
+                if (!empty($usuarioId)) {
+
+                    $stmt = $conexion->prepare("
+                        UPDATE usuarios
+                        SET estado = ?
+                        WHERE id = ?
+                        AND rol = 'alumno'
+                    ");
+
+                    $stmt->execute([$estado, (int)$usuarioId]);
+                }
+
+                $conexion->commit();
+
+            } catch (Throwable $ex) {
+
+                if ($conexion->inTransaction()) {
+                    $conexion->rollBack();
+                }
+
+                throw $ex;
+            }
+
+            header('Location: index.php?ok=estado');
+            exit;
+        }
+
+        // ELIMINAR ESTUDIANTE INACTIVO
+        elseif ($accion === 'eliminar') {
+
+            $id = (int)($_POST['id'] ?? 0);
+
+            if ($id <= 0) {
+                throw new Exception('Estudiante no válido.');
+            }
+
+            $stmt = $conexion->prepare("
+                SELECT estado
+                FROM estudiantes
+                WHERE id = ?
+            ");
+
+            $stmt->execute([$id]);
+            $estudiante = $stmt->fetch(PDO::FETCH_ASSOC);
+
+            if (!$estudiante) {
+                throw new Exception('El estudiante no existe.');
+            }
+
+            if ((int)$estudiante['estado'] !== 0) {
+                throw new Exception('Primero debes dar de baja al estudiante.');
+            }
+
+            $stmt = $conexion->prepare("
+                DELETE FROM estudiantes
+                WHERE id = ?
+            ");
+
+            $stmt->execute([$id]);
+
+            header('Location: index.php?ok=eliminado');
+            exit;
+        }
+
+    } catch (PDOException $ex) {
+
+        if ($ex->getCode() === '23000') {
+
+            if ($accion === 'eliminar') {
+                $error = 'No se puede eliminar porque existen asistencias u otros registros relacionados. El historial se conservará.';
+            } else {
+                $error = 'Ese código de estudiante ya está registrado.';
+            }
+
+        } else {
+            $error = 'Ocurrió un error al procesar la información.';
+        }
+
+    } catch (Throwable $ex) {
+
+        $error = $ex->getMessage();
+    }
+}
+
+if (isset($_GET['ok'])) {
+
+    $mensajes = [
+    'registrado' => 'Estudiante registrado correctamente.',
+    'actualizado' => 'Estudiante actualizado correctamente.',
+    'estado' => 'Estado del estudiante y de su cuenta actualizado.',
+    'eliminado' => 'Estudiante eliminado correctamente.'
+];
+
+    $mensaje = $mensajes[$_GET['ok']] ?? '';
+}
+
+// OBTENER AULAS
+$stmt = $conexion->query("
+    SELECT id, grado, seccion, nivel
+    FROM aulas
+    ORDER BY
+        CASE
+            WHEN nivel = 'primaria' THEN 1
+            WHEN nivel = 'secundaria' THEN 2
+            ELSE 3
+        END,
+        CAST(grado AS UNSIGNED) ASC,
+        seccion ASC
+");
+
+$aulas = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// OBTENER ESTUDIANTE PARA EDITAR
+if (isset($_GET['editar'])) {
+
+    $stmt = $conexion->prepare("
+        SELECT *
+        FROM estudiantes
+        WHERE id = ?
+    ");
+
+    $stmt->execute([(int)$_GET['editar']]);
+    $editar = $stmt->fetch(PDO::FETCH_ASSOC);
+
+    if (!$editar) {
+        $error = 'No se encontró el estudiante seleccionado.';
+    }
+}
+
+// BÚSQUEDA
+$busqueda = trim($_GET['buscar'] ?? '');
+
+$sql = "
+    SELECT
+        e.*,
+        a.grado,
+        a.seccion,
+        a.nivel
+    FROM estudiantes e
+    LEFT JOIN aulas a ON e.aula_id = a.id
+";
+
+if ($busqueda !== '') {
+    $sql .= "
+        WHERE
+            e.codigo LIKE ?
+            OR e.nombres LIKE ?
+            OR e.apellidos LIKE ?
+    ";
+}
+
+$sql .= " ORDER BY e.apellidos ASC, e.nombres ASC";
+
+$stmt = $conexion->prepare($sql);
+
+if ($busqueda !== '') {
+    $termino = "%$busqueda%";
+    $stmt->execute([$termino, $termino, $termino]);
+} else {
+    $stmt->execute();
+}
+
+$estudiantes = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+// CONTADORES
+$total = count($estudiantes);
+
+$activos = 0;
+$inactivos = 0;
+
+foreach ($estudiantes as $estudiante) {
+    if ((int)$estudiante['estado'] === 1) {
+        $activos++;
+    } else {
+        $inactivos++;
+    }
+}
+?>
+
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title>Estudiantes | Colegio Alpamayo</title>
+
+
+/* ==========================================
+   COLEGIO ALPAMAYO - GESTIÓN DE ESTUDIANTES
+========================================== */
+
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: Arial, sans-serif;
+    background: #f4f6fc;
+    color: #17233e;
+}
+
+/* CONTENEDOR PRINCIPAL */
+
+.contenedor {
+    max-width: 1250px;
+    margin: 35px auto;
+    padding: 0 25px;
+}
+
+/* ENCABEZADO */
+
+.encabezado {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 25px;
+    gap: 15px;
+}
+
+.encabezado h1 {
+    margin: 0 0 8px;
+    font-size: 27px;
+}
+
+.encabezado p {
+    color: #78849b;
+    margin: 0;
+}
+
+/* BOTONES GENERALES */
+
+.boton {
+    border: 0;
+    padding: 11px 17px;
+    border-radius: 8px;
+    background: #2864e8;
+    color: white;
+    cursor: pointer;
+    text-decoration: none;
+    font-size: 14px;
+    display: inline-block;
+    transition: .2s ease;
+}
+
+.boton:hover {
+    background: #174fc8;
+}
+
+.secundario {
+    background: #e9eef8;
+    color: #263b60;
+}
+
+.secundario:hover {
+    background: #dce4f3;
+}
+
+/* TARJETAS DE ESTADÍSTICAS */
+
+.tarjetas {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 18px;
+    margin-bottom: 25px;
+}
+
+.tarjeta {
+    background: white;
+    padding: 22px;
+    border-radius: 13px;
+    border: 1px solid #e8edf5;
+    box-shadow: 0 2px 7px rgba(20, 40, 65, .025);
+}
+
+.tarjeta span {
+    color: #78849b;
+    font-size: 13px;
+}
+
+.tarjeta h2 {
+    font-size: 28px;
+    margin: 12px 0 0;
+}
+
+/* PANELES */
+
+.panel {
+    background: white;
+    padding: 24px;
+    border-radius: 13px;
+    border: 1px solid #e8edf5;
+    margin-bottom: 22px;
+    box-shadow: 0 2px 8px rgba(20, 40, 65, .025);
+}
+
+.panel h2 {
+    font-size: 19px;
+    margin: 0 0 20px;
+}
+
+/* FORMULARIO */
+
+.formulario {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 17px;
+}
+
+.campo label {
+    display: block;
+    margin-bottom: 8px;
+    font-size: 13px;
+    font-weight: bold;
+}
+
+.campo input,
+.campo select {
+    width: 100%;
+    padding: 12px;
+    border: 1px solid #dce3ef;
+    border-radius: 8px;
+    outline: none;
+    background: white;
+    font-family: Arial, sans-serif;
+}
+
+.campo input:focus,
+.campo select:focus {
+    border-color: #2864e8;
+}
+
+.acciones {
+    grid-column: 1 / -1;
+    display: flex;
+    gap: 10px;
+}
+
+/* BUSCADOR */
+
+.busqueda {
+    display: flex;
+    gap: 10px;
+    margin-bottom: 20px;
+}
+
+.busqueda input {
+    flex: 1;
+    min-width: 0;
+    padding: 12px;
+    border: 1px solid #dce3ef;
+    border-radius: 8px;
+    outline: none;
+    font-family: Arial, sans-serif;
+}
+
+.busqueda input:focus {
+    border-color: #2864e8;
+}
+
+/* TABLA DE ESTUDIANTES */
+
+.tabla-contenedor {
+    width: 100%;
+    overflow-x: auto;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    min-width: 750px;
+}
+
+th,
+td {
+    text-align: left;
+    padding: 14px 12px;
+    border-bottom: 1px solid #edf0f6;
+    font-size: 13px;
+}
+
+th {
+    color: #71809a;
+    background: #f8f9fc;
+    font-weight: bold;
+}
+
+tbody tr:hover {
+    background: #fafbfe;
+}
+
+/* ESTADOS */
+
+.estado {
+    padding: 6px 10px;
+    border-radius: 20px;
+    font-size: 11px;
+    font-weight: bold;
+    display: inline-block;
+}
+
+.activo {
+    background: #dcfce9;
+    color: #16834a;
+}
+
+.inactivo {
+    background: #fee2e2;
+    color: #bd3434;
+}
+
+/* BOTÓN EDITAR */
+
+.enlace {
+    color: #2864e8;
+    text-decoration: none;
+    font-weight: bold;
+    margin-right: 9px;
+}
+
+.enlace:hover {
+    text-decoration: underline;
+}
+
+/* BOTONES DE ACCIONES */
+
+.btn-accion {
+    border: 0;
+    background: none;
+    cursor: pointer;
+    font-weight: bold;
+    font-size: 13px;
+    padding: 0;
+    margin-right: 9px;
+    font-family: Arial, sans-serif;
+}
+
+/* DAR DE BAJA */
+
+.btn-desactivar {
+    color: #dc2626;
+}
+
+/* REACTIVAR */
+
+.btn-activar {
+    color: #16a34a;
+}
+
+/* ELIMINAR */
+
+.btn-eliminar {
+    color: #dc2626;
+    font-weight: bold;
+}
+
+.btn-eliminar:hover {
+    text-decoration: underline;
+}
+
+/* EFECTO GENERAL */
+
+.btn-accion:hover {
+    text-decoration: underline;
+}
+
+/* MENSAJES */
+
+.alerta {
+    padding: 13px;
+    border-radius: 8px;
+    margin-bottom: 18px;
+    background: #dcfce9;
+    color: #16834a;
+}
+
+.alerta.error {
+    background: #fee2e2;
+    color: #bd3434;
+}
+
+/* TABLA VACÍA */
+
+.sin-datos {
+    padding: 30px;
+    text-align: center;
+    color: #78849b;
+}
+
+/* DISEÑO RESPONSIVE */
+
+@media (max-width: 700px) {
+
+    .contenedor {
+        margin: 20px auto;
+        padding: 0 13px;
+    }
+
+    .tarjetas {
+        grid-template-columns: 1fr;
+    }
+
+    .formulario {
+        grid-template-columns: 1fr;
+    }
+
+    .encabezado {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+
+    .acciones {
+        flex-wrap: wrap;
+    }
+
+    .busqueda {
+        flex-wrap: wrap;
+    }
+
+    .busqueda input {
+        flex-basis: 100%;
+    }
+
+    .panel {
+        padding: 17px;
+    }
+}
+
+</style>
+</head>
+
+<body>
+
+<div class="contenedor">
+
+    <!-- ENCABEZADO -->
+    <div class="encabezado">
+        <div>
+            <h1>Gestión de estudiantes</h1>
+            <p>Registra y administra los estudiantes del colegio.</p>
+        </div>
+
+        <a href="../../index.php" class="boton secundario">
+            Volver al inicio
+        </a>
+    </div>
+
+    <!-- MENSAJES -->
+    <?php if ($mensaje): ?>
+        <div class="alerta">
+            <?= e($mensaje) ?>
+        </div>
+    <?php endif; ?>
+
+    <?php if ($error): ?>
+        <div class="alerta error">
+            <?= e($error) ?>
+        </div>
+    <?php endif; ?>
+
+    <!-- TARJETAS -->
+    <div class="tarjetas">
+
+        <div class="tarjeta">
+            <span>Estudiantes encontrados</span>
+            <h2><?= $total ?></h2>
+        </div>
+
+        <div class="tarjeta">
+            <span>Estudiantes activos</span>
+            <h2><?= $activos ?></h2>
+        </div>
+
+        <div class="tarjeta">
+            <span>Estudiantes dados de baja</span>
+            <h2><?= $inactivos ?></h2>
+        </div>
+
+    </div>
+
+    <!-- REGISTRO Y EDICIÓN -->
+    <div class="panel">
+
+        <h2>
+            <?= $editar
+                ? 'Editar estudiante'
+                : 'Registrar nuevo estudiante' ?>
+        </h2>
+
+        <?php if (count($aulas) === 0): ?>
+
+            <div class="alerta error">
+                Primero debes registrar aulas para poder asignar estudiantes.
+            </div>
+
+        <?php else: ?>
+
+            <form method="POST" class="formulario">
+
+                <input type="hidden" name="accion" value="guardar">
+
+                <input
+                    type="hidden"
+                    name="id"
+                    value="<?= e($editar['id'] ?? '') ?>"
+                >
+
+                <div class="campo">
+                    <label>Código del estudiante</label>
+
+                    <input
+                        type="text"
+                        name="codigo"
+                        required
+                        maxlength="20"
+                        placeholder="Ejemplo: EST001"
+                        value="<?= e($editar['codigo'] ?? '') ?>"
+                    >
+                </div>
+
+                <div class="campo">
+                    <label>Nombres</label>
+
+                    <input
+                        type="text"
+                        name="nombres"
+                        required
+                        maxlength="100"
+                        placeholder="Ingrese los nombres"
+                        value="<?= e($editar['nombres'] ?? '') ?>"
+                    >
+                </div>
+
+                <div class="campo">
+                    <label>Apellidos</label>
+
+                    <input
+                        type="text"
+                        name="apellidos"
+                        required
+                        maxlength="100"
+                        placeholder="Ingrese los apellidos"
+                        value="<?= e($editar['apellidos'] ?? '') ?>"
+                    >
+                </div>
+
+                <div class="campo">
+                    <label>Aula asignada</label>
+
+                    <select name="aula_id" required>
+                        <option value="">Seleccionar aula</option>
+
+                        <?php foreach ($aulas as $aula): ?>
+                            <option
+                                value="<?= e($aula['id']) ?>"
+                                <?= isset($editar['aula_id']) &&
+                                    $editar['aula_id'] == $aula['id']
+                                    ? 'selected' : '' ?>
+                            >
+                                <?= e(ucfirst($aula['nivel'])) ?>
+                                - Grado <?= e($aula['grado']) ?>
+                                - Sección <?= e($aula['seccion']) ?>
+                            </option>
+                        <?php endforeach; ?>
+
+                    </select>
+                </div>
+
+                <div class="acciones">
+
+                    <button type="submit" class="boton">
+                        <?= $editar
+                            ? 'Guardar cambios'
+                            : 'Registrar estudiante' ?>
+                    </button>
+
+                    <?php if ($editar): ?>
+                        <a href="index.php" class="boton secundario">
+                            Cancelar
+                        </a>
+                    <?php endif; ?>
+
+                </div>
+
+            </form>
+
+        <?php endif; ?>
+
+    </div>
+
+    <!-- LISTADO -->
+    <div class="panel">
+
+        <h2>Estudiantes registrados</h2>
+
+        <!-- BUSCADOR -->
+        <form method="GET" class="busqueda">
+
+            <input
+                type="text"
+                name="buscar"
+                placeholder="Buscar por código, nombres o apellidos..."
+                value="<?= e($busqueda) ?>"
+            >
+
+            <button class="boton" type="submit">
+                Buscar
+            </button>
+
+            <a href="index.php" class="boton secundario">
+                Limpiar
+            </a>
+
+        </form>
+
+        <!-- TABLA -->
+        <div class="tabla-contenedor">
+
+            <table>
+
+                <thead>
+                    <tr>
+                        <th>Código</th>
+                        <th>Estudiante</th>
+                        <th>Nivel</th>
+                        <th>Grado</th>
+                        <th>Sección</th>
+                        <th>Estado</th>
+                        <th>Acciones</th>
+                    </tr>
+                </thead>
+
+                <tbody>
+
+                <?php if (count($estudiantes) > 0): ?>
+
+                    <?php foreach ($estudiantes as $estudiante): ?>
+
+                        <tr>
+
+                            <td>
+                                <?= e($estudiante['codigo']) ?>
+                            </td>
+
+                            <td>
+                                <?= e(
+                                    $estudiante['nombres'] . ' ' .
+                                    $estudiante['apellidos']
+                                ) ?>
+                            </td>
+
+                            <td>
+                                <?= e(ucfirst($estudiante['nivel'] ?? 'Sin aula')) ?>
+                            </td>
+
+                            <td>
+                                <?= e($estudiante['grado'] ?? '-') ?>
+                            </td>
+
+                            <td>
+                                <?= e($estudiante['seccion'] ?? '-') ?>
+                            </td>
+
+                            <td>
+    <?php if ((int)$estudiante['estado'] === 1): ?>
+
+        <span class="estado activo">Activo</span>
+
+    <?php else: ?>
+
+        <form
+            method="POST"
+            style="display:inline"
+            onsubmit="return confirm('¿Estás seguro de eliminar definitivamente a este estudiante?');"
+        >
+            <input type="hidden" name="accion" value="eliminar">
+            <input
+                type="hidden"
+                name="id"
+                value="<?= e($estudiante['id']) ?>"
+            >
+
+            <button type="submit" class="btn-accion btn-eliminar">
+                Eliminar
+            </button>
+        </form>
+
+    <?php endif; ?>
+</td>
+
+                            <td>
+
+                                <!-- EDITAR -->
+                                <a
+                                    class="enlace"
+                                    href="index.php?editar=<?= e($estudiante['id']) ?>"
+                                >
+                                    Editar
+                                </a>
+
+                                <!-- DAR DE BAJA O REACTIVAR -->
+                                <form
+                                    method="POST"
+                                    style="display:inline"
+                                    onsubmit="return confirm('¿Confirmas este cambio de estado?');"
+                                >
+
+                                    <input
+                                        type="hidden"
+                                        name="accion"
+                                        value="cambiar_estado"
+                                    >
+
+                                    <input
+                                        type="hidden"
+                                        name="id"
+                                        value="<?= e($estudiante['id']) ?>"
+                                    >
+
+                                    <input
+                                        type="hidden"
+                                        name="estado"
+                                        value="<?= (int)$estudiante['estado'] === 1 ? 0 : 1 ?>"
+                                    >
+
+                                    <button
+                                        type="submit"
+                                        class="btn-accion <?= (int)$estudiante['estado'] === 1
+                                            ? 'btn-desactivar'
+                                            : 'btn-activar' ?>"
+                                    >
+                                        <?= (int)$estudiante['estado'] === 1
+                                            ? 'Dar de baja'
+                                            : 'Reactivar' ?>
+                                    </button>
+
+                                </form>
+
+                            </td>
+
+                        </tr>
+
+                    <?php endforeach; ?>
+
+                <?php else: ?>
+
+                    <tr>
+                        <td colspan="7" class="sin-datos">
+                            No se encontraron estudiantes registrados.
+                        </td>
+                    </tr>
+
+                <?php endif; ?>
+
+                </tbody>
+
+            </table>
+
+        </div>
+
+    </div>
+
+</div>
+
+</body>
+</html>
